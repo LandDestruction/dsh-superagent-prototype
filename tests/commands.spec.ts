@@ -1,6 +1,11 @@
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { CliError, Commands, commandError } from '../src/infra/commands.ts'
+import { CliError, Commands, commandError, commandLine, launchable } from '../src/infra/commands.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -9,6 +14,7 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { key, type OutboundMessage } from '../src/core/index.ts'
 import { testDeployment } from './fixtures/deployment.ts'
+const exec = promisify(execFile)
 const sources = new SourceRegistry(() => SettingsSchema.parse({}))
 sources.register(feishuKind); sources.register(githubKind)
 const send = (commands: Commands, message: OutboundMessage) => sources.send(message, commands)
@@ -212,4 +218,28 @@ it('stops a running command when the signal of its work aborts, or the lifetime,
   lifetime.abort()
   await expect(other).rejects.toThrow()
   expect(Date.now() - started).toBeLessThan(4000)
+})
+
+describe('Windows CLI shims', () => {
+  // Node refuses to execFile a `.cmd`/`.bat` shim (spawn EINVAL), so the shim runs through the command interpreter.
+  it('quotes a shim command line so the interpreter keeps each argument whole', () => {
+    expect(commandLine('C:\\bin\\gh.cmd', ['api', 'repos/a/b?per_page=100&page=2', '-f', 'body=two words']))
+      .toEqual(['/d', '/s', '/c', '"C:\\bin\\gh.cmd api "repos/a/b?per_page=100&page=2" -f "body=two words""'])
+  })
+  it('runs a program directly when it is not a Windows shim', () => {
+    if (process.platform === 'win32') return
+    expect(launchable('/usr/bin/gh', ['api', 'x'])).toEqual({ file: '/usr/bin/gh', args: ['api', 'x'], windowsVerbatimArguments: false })
+  })
+  it.skipIf(process.platform !== 'win32')('runs a .cmd shim with literal arguments through the command interpreter', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'shim-'))
+    try {
+      const shim = join(dir, 'probe.cmd')
+      writeFileSync(shim, '@echo off\r\n> "%~dp0args.txt" echo %*\r\n')
+      const target = launchable(shim, ['api', 'x&y', 'p q', 'plain'])
+      expect(target.windowsVerbatimArguments).toBe(true)
+      await exec(target.file, target.args, { windowsVerbatimArguments: true })
+      // An unquoted `&` would end the command, so the recorded line proves the interpreter kept every argument whole.
+      expect(readFileSync(join(dir, 'args.txt'), 'utf8').trim()).toBe('api "x&y" "p q" plain')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
 })

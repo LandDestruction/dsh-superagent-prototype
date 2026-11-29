@@ -8,6 +8,27 @@ import type { Deployment } from '../deployment.ts'
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
 /**
+ * Quotes one command-line token for `cmd.exe`. The closing quote is repeated before a trailing backslash, which the
+ * interpreter would otherwise read as escaping the quote, so quoted arguments keep their exact text.
+ */
+function quote(value: string): string {
+  const escaped = value.replace(/"/g, '""').replace(/(\\+)$/, '$1$1')
+  return /[\s"&|<>^;,=()%!]/.test(value) || !value ? `"${escaped}"` : escaped
+}
+/** Builds the `cmd.exe` command line for a Windows CLI shim; the caller passes it verbatim so the interpreter runs it unchanged. */
+export function commandLine(program: string, args: readonly string[]): string[] {
+  const line = [program, ...args].map(quote).join(' ')
+  return ['/d', '/s', '/c', `"${line}"`]
+}
+/**
+ * Resolves how to spawn a CLI: Node refuses to execFile a `.cmd`/`.bat` shim on Windows (spawn EINVAL), so such a shim
+ * runs through the command interpreter instead. Other programs run directly on every platform.
+ */
+export function launchable(program: string, args: readonly string[]): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
+  if (process.platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(program)) return { file: program, args: [...args], windowsVerbatimArguments: false }
+  return { file: process.env.ComSpec ?? 'cmd.exe', args: commandLine(program, args), windowsVerbatimArguments: true }
+}
+/**
  * Error thrown by Commands when a CLI invocation fails, capturing stderr diagnostics, API error codes, and exit status without echoing command arguments.
  * Source channels and pollers inspect its code to distinguish deleted conversations from retryable failures.
  */
@@ -67,7 +88,9 @@ export class Commands {
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      const target = launchable(program, args)
+      const { stdout } = await exec(target.file, target.args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+        windowsVerbatimArguments: target.windowsVerbatimArguments,
         env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }

@@ -99,3 +99,9 @@ describe('setup', () => {
     await refuses('feishuCliFailed', { output: expect.stringContaining('not configured') })
   })
 })
+
+it('accepts a Windows absolute path as the state directory and still refuses a relative one', () => {
+  // Workers and the workspace service require a fully qualified path, so a drive-letter path is absolute on Windows.
+  expect(Config.parse({ stateDir: 'C:\\Users\\agent\\.dsh\\state\\superagent' }).stateDir).toBe('C:\\Users\\agent\\.dsh\\state\\superagent')
+  expect(Config.safeParse({ stateDir: 'relative/state' }).success).toBe(false)
+})
