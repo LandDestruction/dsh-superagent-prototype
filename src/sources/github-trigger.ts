@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
 import { escapeRegExp, sameName } from '../infra/text.ts'
+import type { Pull } from './github-pull.ts'
 
 export const SOURCE = 'github'
 /** GitHub reply address: issue/PR conversation, or a review thread when `url` points at a discussion comment. */
@@ -94,8 +95,22 @@ export function issueTrigger(issue: Opened, agent: string): Trigger {
 export function pullTrigger(pull: Opened, agent: string): Trigger {
   return { ...issueTrigger(pull, agent), meta: { number: pull.number, isPr: true, prAuthor: pull.user.login, kind: 'pull' } }
 }
-/** Builds a trigger for a default-branch CI transition; default-branch CI has no person to reply to, so it has no `channel`. */
-export function branchCiTrigger(branch: string, sha: string, revision: number, summary: string, url: string): Trigger {
+/**
+ * Builds the trigger that tells the tickets following a PR that it merged after they ended, so their work can resume on the
+ * merged result. The ID carries the merge time, so a PR reopened and merged again wakes them again.
+ */
+export function mergedTrigger(pr: Pull, agent: string): Trigger {
+  const at = pr.merged_at ?? new Date().toISOString()
+  const by = pr.merged_by && pr.merged_by.login !== 'ghost' ? ` by ${pr.merged_by.login}` : ''
+  const into = pr.base ? ` into ${pr.base.ref}` : ''
+  return { id: key('github-merged', String(pr.number), at), source: SOURCE,
+    threads: [{ source: SOURCE, id: String(pr.number) }], ...author(pr.merged_by ?? pr.user, agent), at,
+    text: [`PR #${pr.number}${pr.title ? ` ${pr.title}` : ''} merged${by}${into} after this ticket ended.`, pr.html_url,
+      'Read what merged before deciding whether anything still needs doing.'].join('\n'),
+    channel: githubChannel(pr.number, pr.html_url), url: pr.html_url,
+    meta: { number: pr.number, isPr: true, prAuthor: pr.user.login, kind: 'pull', merged: true } }
+}
+/** Builds a trigger for a default-branch CI transition; default-branch CI has no person to reply to, so it has no `channel`. */export function branchCiTrigger(branch: string, sha: string, revision: number, summary: string, url: string): Trigger {
   return { id: key('github-ci', `branch:${branch}`, String(revision)), source: SOURCE,
     threads: [{ source: SOURCE, id: `ci:${branch}` }], actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
     text: summary, url, meta: { ci: true, branch, sha, revision } }

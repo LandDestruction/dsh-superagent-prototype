@@ -572,6 +572,32 @@ describe('github source', () => {
     expect(h.store.tickets.get('t9')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
   })
+  it('wakes the tickets a PR leaves behind when it merges after they ended, once per merge', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9),
+      ended: { at: '2026-09-01T00:00:00Z', by: 'executor', outcome: 'completed' } })
+    h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+      subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+    const merged = { ...endedPull(9, '2026-09-09T00:00:00Z'), merged_by: { login: 'carol', type: 'User' }, base: { ref: 'main' } }
+    await observePull(h, merged)
+    expect(h.receive).toHaveBeenCalledOnce()
+    expect(h.receive.mock.calls[0]![0]).toMatchObject({ source: 'github', human: true, actor: { id: 'carol' },
+      threads: [{ source: 'github', id: '9' }], meta: { number: 9, isPr: true, kind: 'pull', merged: true } })
+    expect(h.receive.mock.calls[0]![0].text).toContain('merged by carol into main after this ticket ended')
+    // The merge is reported once, however often the PR is read again.
+    await observePull(h, merged)
+    expect(h.receive).toHaveBeenCalledOnce()
+    // A ticket still following the PR when it merges ends with it and is not woken for that same merge.
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    expect(await observePull(h, merged)).toBe(true)
+    expect(h.receive).toHaveBeenCalledOnce()
+    // The agent merging its own PR wakes nobody, and a PR no ticket follows has nothing to wake.
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9), ended: { at: '2026-09-01T00:00:00Z', by: 'executor', outcome: 'completed' } })
+    await observePull(h, { ...merged, number: 10, merged_at: '2026-09-09T01:00:00Z', merged_by: { login: 'agent-bot' } })
+    await observePull(h, { ...merged, number: 11, merged_at: '2026-09-09T02:00:00Z' })
+    expect(h.receive).toHaveBeenCalledOnce()
+    h.store.close()
+  })
   it('reads each notified Issue alone and reads a failed one again next round, from where it was', async () => {
     const h = host()
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')

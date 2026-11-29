@@ -4,12 +4,13 @@ import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, ty
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
-import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
+import { githubPage, mergedTrigger, SOURCE, UserSchema } from './github-trigger.ts'
 
 const PullSchema = z.looseObject({
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
   body: z.string().nullish(), created_at: z.string().optional(),
   merged: z.boolean().optional(), merged_at: z.string().nullish(), closed_at: z.string().nullish(), auto_merge: z.unknown().optional(),
+  merged_by: UserSchema.optional(), base: z.looseObject({ ref: z.string() }).optional(),
   head: z.looseObject({ sha: z.string(), ref: z.string(), repo: z.looseObject({ full_name: z.string() }).nullish() }),
 })
 export type Pull = z.infer<typeof PullSchema> & { number: number }
@@ -56,8 +57,11 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
  */
 export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean> {
   const ended = pr.state === 'closed' || !!pr.merged
-  if (ended) closePull(ctx, pr)
-  else {
+  if (ended) {
+    // A ticket still following the PR ends with it; one that ended earlier hears of the merge as a Trigger instead.
+    const handled = closePull(ctx, pr)
+    if (pr.merged) await observeMerge(ctx, pr, !handled)
+  } else {
     const candidates = agentPull(pr, ctx.deployment) ? ctx.tickets.open().filter(ticket => ticketBranch(ticket, pr.head.ref)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
     // A PR the ticket followed until it closed, and that is open again, is followed again.
@@ -77,10 +81,26 @@ function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): voi
  * Reports a merged or closed PR once to the open tickets that follow it, whose end the core decides.
  * Their subscription to the PR stays so a later human comment there resumes the ticket.
  */
-function closePull(ctx: SourceContext, pr: Pull): void {
-  if (!ctx.tickets.open().some(ticket => pullsOf(ticket, true).includes(pr.number))) return
+function closePull(ctx: SourceContext, pr: Pull): boolean {
+  if (!ctx.tickets.open().some(ticket => pullsOf(ticket, true).includes(pr.number))) return false
   const at = pr.merged_at ?? pr.closed_at ?? new Date().toISOString()
   ctx.tickets.threadClosed({ source: SOURCE, id: String(pr.number) }, pr.merged ? 'merged' : 'closed', at)
+  return true
+}
+/**
+ * Wakes the tickets that keep following a PR after their ticket ended, once per merge, so the merged result can be read.
+ * The merge is kept on the PR's Thread, so a Ticket that ended with it is not woken for work it finished, and a PR the
+ * agent merged itself wakes nobody.
+ */
+async function observeMerge(ctx: SourceContext, pr: Pull, resume: boolean): Promise<void> {
+  const at = pr.merged_at ?? new Date().toISOString()
+  const thread = ctx.threads.get(`github:${pr.number}`)
+  if (thread?.meta.merged === at) return
+  ctx.threads.patch(`github:${pr.number}`, { merged: at })
+  const by = pr.merged_by?.login
+  if (!resume || !by || sameName(by, ctx.deployment.github.login)) return
+  if (!thread?.subscriptions.length) return
+  await ctx.receive(mergedTrigger(pr, ctx.deployment.github.login))
 }
 /**
  * Builds idempotent outbound notices for IM conversations when a ticket ends with its PR (selecting the last-closed PR it
